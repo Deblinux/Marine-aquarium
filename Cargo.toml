@@ -1,0 +1,21 @@
+[package]
+name = "marine_aquarium"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+softbuffer = "0.4"
+winit = "0.29"
+wgpu = "0.20"
+glam = "0.28"
+gltf = { version = "1.4", features = ["import", "names"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rand = "0.8"
+bytemuck = { version = "1.16", features = ["derive"] }
+pollster = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
