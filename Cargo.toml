@@ -13,6 +13,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 rand = "0.8"
 bytemuck = { version = "1.16", features = ["derive"] }
 pollster = "0.4"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.31", features = ["client", "staging"] }
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

@@ -1038,9 +1038,12 @@ dependencies = [
  "glam",
  "gltf",
  "image",
+ "libc",
  "pollster",
  "rand",
  "softbuffer",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
  "winit",
 ]
