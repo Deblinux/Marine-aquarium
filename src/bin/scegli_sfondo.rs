@@ -285,6 +285,8 @@ wayland_cycle() {
         "$BIN" >/dev/null 2>&1 &
         APP_PID=$!
         wait "$APP_PID" 2>/dev/null || true
+        WAITING_FOR_ACTIVITY="no"
+        sleep 0.5
       fi
       ;;
     2)
@@ -330,6 +332,8 @@ legacy_cycle() {
       sleep 0.4
     done
     wait "$APP_PID" 2>/dev/null || true
+    WAITING_FOR_ACTIVITY="no"
+    sleep 0.5
   fi
 }
 
