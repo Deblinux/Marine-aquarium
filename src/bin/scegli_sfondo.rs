@@ -1,9 +1,10 @@
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::num::NonZeroU32;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use image::imageops::FilterType;
@@ -19,15 +20,55 @@ const MAX_TOTAL_FISH: usize = 18;
 const SCREENSAVER_MINUTES_OPTIONS: [u32; 7] = [0, 1, 2, 3, 5, 10, 15];
 const SCREENSAVER_SCRIPT_PATH: &str = "/usr/local/bin/marine-aquarium-screensaver.sh";
 const AQUARIUM_BIN_PATH: &str = "/usr/local/bin/marine_aquarium";
-const APP_VERSION: &str = "1.0.0";
+const APP_VERSION: &str = "1.1.0";
 const DONATION_URL: &str = "https://www.andrealinux.it/donazioni/";
 const EMBEDDED_ICON_BYTES: &[u8] = include_bytes!("../../assets/Marine-acquarium.png");
+
+const KDE_LAUNCH_SCRIPT_CONTENT: &str = r#"#!/usr/bin/env bash
+set -u
+
+BIN="/usr/local/bin/marine_aquarium"
+CFG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/marine_aquarium/acquario.txt"
+
+screensaver_enabled="si"
+if [ -r "$CFG_FILE" ]; then
+  while IFS='=' read -r raw_key raw_val; do
+    key=$(printf '%s' "$raw_key" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    val=$(printf '%s' "$raw_val" | sed 's/#.*$//' | xargs 2>/dev/null || true)
+    val_low=$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')
+    if [ "$key" = "screensaver" ]; then
+      case "$val_low" in
+        si|s|yes|y|true|1|on) screensaver_enabled="si" ;;
+        no|n|false|0|off) screensaver_enabled="no" ;;
+      esac
+    fi
+  done < "$CFG_FILE"
+fi
+
+[ "$screensaver_enabled" = "si" ] || exit 0
+pgrep -x "marine_aquarium" >/dev/null 2>&1 && exit 0
+[ -x "$BIN" ] && "$BIN" >/dev/null 2>&1 &
+"#;
 
 const SCREENSAVER_SCRIPT_CONTENT: &str = r#"#!/usr/bin/env bash
 set -u
 
 BIN="/usr/local/bin/marine_aquarium"
 CFG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/marine_aquarium/acquario.txt"
+LOCK_FILE="/tmp/marine-aquarium-screensaver-${UID:-$(id -u)}.lock"
+
+exec 9>"$LOCK_FILE" || exit 1
+flock -n 9 || exit 0
+
+IDLE_MS=""
+DBUS_MULT=""
+DBUS_PREV_RAW=""
+DBUS_PREV_T=0
+WAITING_FOR_ACTIVITY="no"
+
+now_ms() {
+  echo $(( $(date +%s%N) / 1000000 ))
+}
 
 read_config() {
   screensaver_enabled="si"
@@ -64,7 +105,7 @@ read_config() {
 }
 
 suppress_other_savers() {
-  for p in xscreensaver mate-screensaver xfce4-screensaver cinnamon-screensaver; do
+  for p in xscreensaver mate-screensaver xfce4-screensaver cinnamon-screensaver kscreenlocker_greet; do
     pkill -x "$p" >/dev/null 2>&1 || true
   done
   if [ -n "${DISPLAY:-}" ] && command -v xset >/dev/null 2>&1; then
@@ -72,43 +113,244 @@ suppress_other_savers() {
   fi
 }
 
-get_idle_ms() {
+# Ogni funzione idle_* imposta IDLE_MS (millisecondi) e ritorna 0 solo se il valore e' affidabile.
+# Non si usa $(...) perche' le variabili di calibrazione devono sopravvivere tra una chiamata e l'altra.
+
+# X11 (MATE, XFCE, Cinnamon, LXQt, i3, Openbox, ecc.): restituisce millisecondi.
+idle_xprintidle() {
+  IDLE_MS=""
   if [ -n "${DISPLAY:-}" ] && command -v xprintidle >/dev/null 2>&1; then
     local val
     val=$(xprintidle 2>/dev/null || true)
     if [[ "$val" =~ ^[0-9]+$ ]]; then
-      echo "$val"
+      IDLE_MS="$val"
       return 0
     fi
   fi
+  return 1
+}
 
-  local now_s last_s
-  now_s=$(date +%s)
-  last_s=$(stat -c %X /dev/input/event* 2>/dev/null | sort -nr | head -n1 || true)
-  if [[ "$last_s" =~ ^[0-9]+$ ]] && [ "$last_s" -gt 0 ] && [ "$now_s" -ge "$last_s" ]; then
-    echo $(( (now_s - last_s) * 1000 ))
+# GNOME/Mutter (Wayland e X11): restituisce millisecondi.
+idle_mutter() {
+  IDLE_MS=""
+  command -v gdbus >/dev/null 2>&1 || return 1
+  local raw num
+  raw=$(gdbus call --session \
+    --dest org.gnome.Mutter.IdleMonitor \
+    --object-path /org/gnome/Mutter/IdleMonitor/Core \
+    --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null) || return 1
+  num=$(printf '%s' "$raw" | grep -oE 'uint(32|64) [0-9]+' | grep -oE '[0-9]+$' | head -n1)
+  if [[ "$num" =~ ^[0-9]+$ ]]; then
+    IDLE_MS="$num"
+    return 0
+  fi
+  return 1
+}
+
+# org.freedesktop.ScreenSaver.GetSessionIdleTime (ambienti compatibili D-Bus).
+# L'unita' (ms o secondi) viene calibrata misurando la crescita reale rispetto al tempo trascorso.
+# Finche' la fonte non e' calibrata e coerente NON e' considerata affidabile (ritorna 1).
+idle_dbus_screensaver() {
+  IDLE_MS=""
+  command -v gdbus >/dev/null 2>&1 || return 1
+  local raw num t elapsed delta
+  raw=$(gdbus call --session \
+    --dest org.freedesktop.ScreenSaver \
+    --object-path /org/freedesktop/ScreenSaver \
+    --method org.freedesktop.ScreenSaver.GetSessionIdleTime 2>/dev/null) || return 1
+  num=$(printf '%s' "$raw" | grep -oE 'uint(32|64) [0-9]+' | grep -oE '[0-9]+$' | head -n1)
+  [[ "$num" =~ ^[0-9]+$ ]] || return 1
+  t=$(now_ms)
+
+  if [ -z "$DBUS_MULT" ]; then
+    if [ -z "$DBUS_PREV_RAW" ] || [ "$num" -lt "$DBUS_PREV_RAW" ]; then
+      DBUS_PREV_RAW="$num"
+      DBUS_PREV_T="$t"
+      return 1
+    fi
+    elapsed=$(( t - DBUS_PREV_T ))
+    if [ "$elapsed" -lt 2000 ]; then
+      return 1
+    fi
+    delta=$(( num - DBUS_PREV_RAW ))
+    if [ $(( delta * 10 )) -ge $(( elapsed * 7 )) ] && [ $(( delta * 10 )) -le $(( elapsed * 13 )) ]; then
+      DBUS_MULT=1
+    elif [ $(( delta * 10000 )) -ge $(( elapsed * 7 )) ] && [ $(( delta * 10000 )) -le $(( elapsed * 13 )) ]; then
+      DBUS_MULT=1000
+    else
+      DBUS_PREV_RAW="$num"
+      DBUS_PREV_T="$t"
+      return 1
+    fi
+  fi
+
+  IDLE_MS=$(( num * DBUS_MULT ))
+  return 0
+}
+
+is_wayland() {
+  [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]
+}
+
+aquarium_running() {
+  pgrep -fx "$BIN" >/dev/null 2>&1 || pgrep -x "marine_aquarium" >/dev/null 2>&1
+}
+
+# Restituisce 0 solo quando una fonte affidabile e' disponibile; altrimenti 1 (mai falsi positivi).
+get_idle_ms() {
+  if is_wayland; then
+    idle_mutter && return 0
+    idle_dbus_screensaver && return 0
+    IDLE_MS=""
+    return 1
+  fi
+  idle_xprintidle && return 0
+  idle_mutter && return 0
+  idle_dbus_screensaver && return 0
+  IDLE_MS=""
+  return 1
+}
+
+activity_detected_while_running() {
+  if get_idle_ms && [ "$IDLE_MS" -lt 1500 ]; then
+    return 0
+  fi
+  return 1
+}
+
+refresh_activity_cooldown() {
+  if [ "$WAITING_FOR_ACTIVITY" = "yes" ]; then
+    if get_idle_ms && [ "$IDLE_MS" -lt 2000 ]; then
+      WAITING_FOR_ACTIVITY="no"
+    fi
+  fi
+}
+
+HELPER_PID=""
+HELPER_MS=""
+WL_SUPPORTED="si"
+WL_FAILS=0
+
+stop_helper() {
+  if [ -n "$HELPER_PID" ]; then
+    kill "$HELPER_PID" 2>/dev/null || true
+    wait "$HELPER_PID" 2>/dev/null || true
+  fi
+  HELPER_PID=""
+  HELPER_MS=""
+}
+
+# Wayland: l'inattivita' e' misurata dal compositor (protocollo ext-idle-notify-v1),
+# tramite "marine_aquarium --wait-idle <ms>" che termina con 0 quando l'utente e' inattivo.
+wayland_cycle() {
+  local ms rc
+  ms=$((screensaver_minuti * 60 * 1000))
+
+  if [ -n "$HELPER_PID" ] && [ "$HELPER_MS" != "$ms" ]; then
+    stop_helper
+  fi
+
+  if aquarium_running; then
+    stop_helper
+    WAITING_FOR_ACTIVITY="yes"
     return 0
   fi
 
-  echo 0
+  if [ "$WAITING_FOR_ACTIVITY" = "yes" ]; then
+    stop_helper
+    return 0
+  fi
+
+  if [ -z "$HELPER_PID" ]; then
+    "$BIN" --wait-idle "$ms" >/dev/null 2>&1 &
+    HELPER_PID=$!
+    HELPER_MS="$ms"
+    return 0
+  fi
+
+  if kill -0 "$HELPER_PID" 2>/dev/null; then
+    return 0
+  fi
+
+  rc=0
+  wait "$HELPER_PID" 2>/dev/null || rc=$?
+  HELPER_PID=""
+  HELPER_MS=""
+
+  case "$rc" in
+    0)
+      WL_FAILS=0
+      if ! aquarium_running && [ "$WAITING_FOR_ACTIVITY" = "no" ]; then
+        WAITING_FOR_ACTIVITY="yes"
+        "$BIN" >/dev/null 2>&1 &
+        APP_PID=$!
+        wait "$APP_PID" 2>/dev/null || true
+      fi
+      ;;
+    2)
+      WL_SUPPORTED="no"
+      ;;
+    *)
+      WL_FAILS=$((WL_FAILS + 1))
+      if [ "$WL_FAILS" -ge 3 ]; then
+        WL_SUPPORTED="no"
+      fi
+      ;;
+  esac
+  return 0
+}
+
+# X11 (MATE, XFCE, Cinnamon, ecc.) e fallback D-Bus calibrato
+legacy_cycle() {
+  local idle_target_ms
+  idle_target_ms=$((screensaver_minuti * 60 * 1000))
+  if aquarium_running; then
+    WAITING_FOR_ACTIVITY="yes"
+    return 0
+  fi
+  if [ "$WAITING_FOR_ACTIVITY" = "yes" ]; then
+    return 0
+  fi
+  if get_idle_ms && [ "$IDLE_MS" -ge "$idle_target_ms" ] && [ -x "$BIN" ]; then
+    if aquarium_running; then
+      return 0
+    fi
+    WAITING_FOR_ACTIVITY="yes"
+    "$BIN" >/dev/null 2>&1 &
+    APP_PID=$!
+    sleep 2
+
+    while kill -0 "$APP_PID" 2>/dev/null; do
+      if activity_detected_while_running; then
+        kill "$APP_PID" 2>/dev/null || true
+        sleep 0.2
+        kill -9 "$APP_PID" 2>/dev/null || true
+        break
+      fi
+      sleep 0.4
+    done
+    wait "$APP_PID" 2>/dev/null || true
+  fi
 }
 
 while true; do
   read_config
+  refresh_activity_cooldown
 
   if [ "$screensaver_enabled" = "si" ] && [ "$screensaver_minuti" -gt 0 ]; then
     if [ "$disattiva_altri" = "si" ]; then
       suppress_other_savers
     fi
 
-    idle_ms=$((screensaver_minuti * 60 * 1000))
-    if ! pgrep -x "marine_aquarium" >/dev/null 2>&1; then
-      idle=$(get_idle_ms)
-      if [ "${idle:-0}" -ge "$idle_ms" ] && [ -x "$BIN" ]; then
-        "$BIN" >/dev/null 2>&1 &
-        sleep 5
-      fi
+    if is_wayland && [ "$WL_SUPPORTED" = "si" ] && [ -x "$BIN" ]; then
+      wayland_cycle
+    else
+      stop_helper
+      legacy_cycle
     fi
+  else
+    WAITING_FOR_ACTIVITY="no"
+    stop_helper
   fi
 
   sleep 5
@@ -330,6 +572,31 @@ impl Rect {
     }
 }
 
+unsafe extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+    fn getuid() -> u32;
+}
+
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
+
+fn acquire_gui_instance_lock() -> Option<File> {
+    let uid = unsafe { getuid() };
+    let lock_path = format!("/tmp/marine-aquarium-scegli-sfondo-{uid}.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc == 0 {
+        Some(file)
+    } else {
+        None
+    }
+}
+
 fn load_embedded_icon() -> Option<Icon> {
     let img = image::load_from_memory(EMBEDDED_ICON_BYTES).ok()?;
     let rgba = img.resize_exact(256, 256, FilterType::Triangle).to_rgba8();
@@ -344,11 +611,23 @@ fn detect_italian() -> bool {
         .unwrap_or(false)
 }
 
-fn config_dir() -> Option<PathBuf> {
+fn base_config_dir() -> Option<PathBuf> {
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("marine_aquarium"))
+    Some(base)
+}
+
+fn config_dir() -> Option<PathBuf> {
+    Some(base_config_dir()?.join("marine_aquarium"))
+}
+
+fn autostart_desktop_path() -> Option<PathBuf> {
+    Some(
+        base_config_dir()?
+            .join("autostart")
+            .join("marine-aquarium-screensaver.desktop"),
+    )
 }
 
 fn bg_config_file_path() -> Option<PathBuf> {
@@ -443,6 +722,7 @@ fn disable_other_desktop_screensavers() {
         "mate-screensaver",
         "xfce4-screensaver",
         "cinnamon-screensaver",
+        "kscreenlocker_greet",
     ];
     for p in procs {
         let _ = Command::new("pkill").arg("-x").arg(p).output();
@@ -468,67 +748,109 @@ fn disable_other_desktop_screensavers() {
         .output();
 }
 
-fn ensure_screensaver_script_and_daemon() {
-    let script_path = Path::new(SCREENSAVER_SCRIPT_PATH);
-    let mut script_ready = script_path.exists();
-
-    if !script_ready {
-        let tmp_path = env::temp_dir().join(format!(
-            "marine-aquarium-screensaver-{}.sh",
-            std::process::id()
-        ));
-        if fs::write(&tmp_path, SCREENSAVER_SCRIPT_CONTENT).is_ok() {
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
-            let tmp_str = tmp_path.to_str().unwrap_or("");
-            let status = Command::new("pkexec")
-                .args(["cp", tmp_str, SCREENSAVER_SCRIPT_PATH])
-                .status();
-            let _ = fs::remove_file(&tmp_path);
-            if let Ok(st) = status {
-                if st.success() {
-                    let _ = Command::new("pkexec")
-                        .args(["chmod", "0755", SCREENSAVER_SCRIPT_PATH])
-                        .status();
-                    script_ready = script_path.exists();
-                }
-            }
-        }
+fn write_local_executable(path: &Path, content: &str) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
     }
+    if fs::write(path, content).is_ok() {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+        return path.exists();
+    }
+    false
+}
 
-    if !script_ready {
-        if let Some(cfg_dir) = config_dir() {
-            let local_script = cfg_dir.join("marine-aquarium-screensaver.sh");
-            if fs::write(&local_script, SCREENSAVER_SCRIPT_CONTENT).is_ok() {
-                let _ = fs::set_permissions(&local_script, fs::Permissions::from_mode(0o755));
-                let local_str = local_script
-                    .to_str()
-                    .unwrap_or("marine-aquarium-screensaver.sh");
-                let already_running = Command::new("pgrep")
-                    .args(["-f", local_str])
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
-                if !already_running {
-                    let _ = Command::new(&local_script).spawn();
-                }
-            }
-        }
+fn sync_autostart_entry(enabled: bool, saver_exec: &Path) {
+    let Some(desktop_path) = autostart_desktop_path() else {
+        return;
+    };
+    if !enabled {
+        let _ = fs::remove_file(&desktop_path);
         return;
     }
+    if let Some(parent) = desktop_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let content = format!(
+        "[Desktop Entry]\nType=Application\nName=Marine Aquarium Screensaver\nComment=Avvia il demone dello screensaver Marine Aquarium\nExec={}\nTerminal=false\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n",
+        saver_exec.display()
+    );
+    let _ = fs::write(&desktop_path, content);
+}
 
-    let already_running = Command::new("pgrep")
-        .args(["-f", SCREENSAVER_SCRIPT_PATH])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !already_running {
-        let _ = Command::new(SCREENSAVER_SCRIPT_PATH).spawn();
+fn stop_daemon_and_saver() {
+    let _ = Command::new("pkill")
+        .args(["-f", "marine-aquarium-screensaver.sh"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("pkill")
+        .args(["-x", "marine_aquarium"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn restart_daemon_detached(script_path: &Path) {
+    stop_daemon_and_saver();
+    if !script_path.exists() {
+        return;
+    }
+    let spawned = Command::new("setsid")
+        .arg(script_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if spawned.is_err() {
+        let _ = Command::new(script_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+fn ensure_screensaver_script_and_daemon(should_run: bool) {
+    let mut local_saver_path: Option<PathBuf> = None;
+
+    if let Some(cfg_dir) = config_dir() {
+        let l_launch = cfg_dir.join("marine-aquarium-launch.sh");
+        let l_saver = cfg_dir.join("marine-aquarium-screensaver.sh");
+        let _ = write_local_executable(&l_launch, KDE_LAUNCH_SCRIPT_CONTENT);
+        if write_local_executable(&l_saver, SCREENSAVER_SCRIPT_CONTENT) {
+            local_saver_path = Some(l_saver);
+        }
+    }
+
+    let active_saver: Option<PathBuf> = local_saver_path.or_else(|| {
+        let sys_saver = PathBuf::from(SCREENSAVER_SCRIPT_PATH);
+        if sys_saver.exists() {
+            Some(sys_saver)
+        } else {
+            None
+        }
+    });
+
+    if let Some(ref saver_exe) = active_saver {
+        sync_autostart_entry(should_run, saver_exe);
+    } else {
+        sync_autostart_entry(false, Path::new(SCREENSAVER_SCRIPT_PATH));
+    }
+
+    if should_run {
+        if let Some(ref saver_exe) = active_saver {
+            restart_daemon_detached(saver_exe);
+        }
+    } else {
+        stop_daemon_and_saver();
     }
 }
 
 fn launch_screensaver_test(selected_bg_id: &str, setup: &AquariumSetup) {
     save_background(selected_bg_id);
-    save_aquarium_setup(setup);
+    save_aquarium_setup_without_daemon_restart(setup);
 
     let _ = Command::new("pkill").args(["-x", "marine_aquarium"]).output();
 
@@ -558,7 +880,7 @@ fn save_background(id: &str) {
     let _ = fs::write(path, format!("{id}\n"));
 }
 
-fn save_aquarium_setup(setup: &AquariumSetup) {
+fn build_config_text(setup: &AquariumSetup) -> (AquariumSetup, String) {
     let mut safe_setup = AquariumSetup {
         polpo: setup.polpo,
         fish_counts: setup.fish_counts,
@@ -570,12 +892,6 @@ fn save_aquarium_setup(setup: &AquariumSetup) {
     };
     safe_setup.clamp_limits();
 
-    let Some(path) = aquarium_config_file_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let mut out = String::new();
     out.push_str(&format!("polpo = {}\n", safe_setup.polpo));
     out.push_str(&format!(
@@ -609,14 +925,36 @@ fn save_aquarium_setup(setup: &AquariumSetup) {
     for (i, id) in FISH_IDS.iter().enumerate() {
         out.push_str(&format!("{id} = {}\n", safe_setup.fish_counts[i]));
     }
+    (safe_setup, out)
+}
+
+fn save_aquarium_setup_without_daemon_restart(setup: &AquariumSetup) {
+    let Some(path) = aquarium_config_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let (_safe_setup, out) = build_config_text(setup);
+    let _ = fs::write(path, out);
+}
+
+fn save_aquarium_setup(setup: &AquariumSetup) {
+    let Some(path) = aquarium_config_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let (safe_setup, out) = build_config_text(setup);
     let _ = fs::write(path, out);
 
-    if safe_setup.screensaver_enabled {
-        if safe_setup.disable_other_savers {
-            disable_other_desktop_screensavers();
-        }
-        ensure_screensaver_script_and_daemon();
+    if safe_setup.disable_other_savers {
+        disable_other_desktop_screensavers();
     }
+
+    let should_run = safe_setup.screensaver_enabled && safe_setup.screensaver_minutes > 0;
+    ensure_screensaver_script_and_daemon(should_run);
 }
 
 fn split_two_lines(label: &str) -> (String, Option<String>) {
@@ -1575,6 +1913,10 @@ struct AboutWindowState {
 }
 
 fn main() {
+    let Some(_instance_lock) = acquire_gui_instance_lock() else {
+        return;
+    };
+
     let mut is_it = detect_italian();
     let mut selected = initial_index();
     let mut setup = load_aquarium_setup();
